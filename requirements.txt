@@ -1,0 +1,25 @@
+# === Temel bağımlılıklar ===
+numpy==1.26.4
+opencv-python==4.10.0.84
+matplotlib==3.9.2
+scikit-learn==1.5.2
+joblib==1.4.2
+tqdm==4.66.5
+pillow==10.4.0
+PyYAML==6.0.3
+
+# === YOLO (GPU destekli) ===
+ultralytics==8.3.34
+omegaconf==2.3.0
+
+# === ArcFace ve ONNX ===
+onnx==1.16.2
+onnxruntime-gpu==1.23.2
+
+# === FastAPI (isteğe bağlı REST API için) ===
+fastapi==0.115.2
+uvicorn==0.32.0
+
+# === Diğer yardımcı kütüphaneler ===
+requests==2.32.3
+protobuf==4.25.3
