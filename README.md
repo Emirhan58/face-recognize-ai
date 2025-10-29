@@ -39,6 +39,8 @@ python arc_enroll.py --data_dir dataset --out_db face_db.pkl
 ```bash
 python arc_recognize_realtime.py --db face_db.pkl --source 0 --show
 python arc_recognize_realtime.py --db face_db.pkl --source http://192.168.1.23:4747/video  --show
+python arc_recognize_realtime.py --db face_db.pkl --source "http://192.168.1.23:4747/video" --show --det_every 6 --tracker csrt --threshold 0.40
+
 ```
 ### Tek görsel
 ```bash

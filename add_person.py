@@ -1,25 +1,19 @@
-# add_person.py
 import os, cv2, time, argparse, joblib, numpy as np
 from ultralytics import YOLO
-from arc_utils import ArcFaceONNX  # bizdeki ONNX helper
+from arc_utils import ArcFaceONNX
 from glob import glob
 
 def append_person(db_path, name, new_embs):
     db = joblib.load(db_path)
-    persons = db.get("persons", {})
-    protos  = db.get("protos", {})
+    persons = db.get("persons", {}); protos = db.get("protos", {})
+    E_new = np.stack(new_embs, axis=0)
     if name in persons:
-        E = persons[name]
-        E = np.vstack([E, np.stack(new_embs, axis=0)])
+        E = np.vstack([persons[name], E_new])
     else:
-        E = np.stack(new_embs, axis=0)
-    proto = E.mean(axis=0); proto = proto / (np.linalg.norm(proto)+1e-8)
-    persons[name] = E.astype(np.float32)
-    protos[name]  = proto.astype(np.float32)
-    db["persons"] = persons; db["protos"] = protos
-    # güvenli kaydet
-    tmp = db_path + ".tmp"
-    joblib.dump(db, tmp)
+        E = E_new
+    proto = E.mean(axis=0); proto /= (np.linalg.norm(proto) + 1e-8)
+    persons[name] = E.astype(np.float32); protos[name] = proto.astype(np.float32)
+    tmp = db_path + ".tmp"; joblib.dump({"persons": persons, "protos": protos, "meta": db.get("meta", {})}, tmp)
     os.replace(tmp, db_path)
     print(f"[OK] '{name}' eklendi. Toplam örnek: {E.shape[0]}  -> {db_path}")
 
@@ -31,48 +25,55 @@ def collect_from_folder(yolo, arc, folder, min_conf=0.3, min_face=40, use_all=Fa
         img = cv2.imread(p); 
         if img is None: continue
         res = yolo.predict(source=img, device=0, verbose=False)[0]
-        boxes=[]
-        for b in res.boxes:
+        faces, pts = [], []
+        for i, b in enumerate(res.boxes):
             conf=float(b.conf[0].cpu().numpy())
             if conf<min_conf: continue
-            x1,y1,x2,y2 = map(int, b.xyxy[0].cpu().numpy()); boxes.append((x1,y1,x2,y2,conf))
-        if not boxes: continue
-        if not use_all:
-            boxes.sort(key=lambda bb:(bb[2]-bb[0])*(bb[3]-bb[1]), reverse=True)
-            boxes=[boxes[0]]
-        for (x1,y1,x2,y2,_) in boxes:
+            x1,y1,x2,y2 = map(int, b.xyxy[0].cpu().numpy())
             h,w=img.shape[:2]
             x1,y1=max(0,x1),max(0,y1); x2,y2=min(w,x2),min(h,y2)
             face=img[y1:y2, x1:x2]
             if face.size==0 or min(face.shape[:2])<min_face: continue
-            embs.append(arc.embed(face))
+            faces.append(face)
+            kp = res.keypoints.xy[i].cpu().numpy().astype(np.float32) if getattr(res,"keypoints",None) is not None else None
+            pts.append(kp)
+        if not faces: continue
+        # en büyük yüz istiyorsan:
+        if not use_all:
+            areas = [f.shape[0]*f.shape[1] for f in faces]
+            k = int(np.argmax(areas))
+            faces, pts = [faces[k]], [pts[k]]
+        E = arc.embed_batch(faces, pts)
+        if E.size: embs.extend(list(E))
     return embs
 
 def collect_from_camera(yolo, arc, wanted=50, min_conf=0.3, min_face=40):
     cap=cv2.VideoCapture(0)
     if not cap.isOpened(): raise RuntimeError("Kamera açılamadı")
-    embs=[]; last_save=time.time()
-    print("[INFO] Kameradan topluyoruz. Yüzünü birkaç açıdan göster. 'q' = çıkış.")
+    embs=[]
+    print("[INFO] Kameradan topluyoruz. 'q' = çıkış.")
     while len(embs)<wanted:
         ret, frame = cap.read()
         if not ret: break
         res = yolo.predict(source=frame, device=0, verbose=False)[0]
-        boxes=[]
-        for b in res.boxes:
+        faces, pts = [], []
+        for i, b in enumerate(res.boxes):
             conf=float(b.conf[0].cpu().numpy())
             if conf<min_conf: continue
-            x1,y1,x2,y2 = map(int, b.xyxy[0].cpu().numpy()); boxes.append((x1,y1,x2,y2,conf))
-        if boxes:
-            boxes.sort(key=lambda bb:(bb[2]-bb[0])*(bb[3]-bb[1]), reverse=True)
-            x1,y1,x2,y2,_=boxes[0]
+            x1,y1,x2,y2 = map(int, b.xyxy[0].cpu().numpy())
             h,w=frame.shape[:2]
             x1,y1=max(0,x1),max(0,y1); x2,y2=min(w,x2),min(h,y2)
             face=frame[y1:y2, x1:x2]
-            if face.size and min(face.shape[:2])>=min_face:
-                embs.append(arc.embed(face))
-                cv2.rectangle(frame,(x1,y1),(x2,y2),(0,255,0),2)
-        cv2.putText(frame, f"samples: {len(embs)}/{wanted}", (10,30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,0,0),2)
+            if face.size==0 or min(face.shape[:2])<min_face: continue
+            faces.append(face)
+            kp = res.keypoints.xy[i].cpu().numpy().astype(np.float32) if getattr(res,"keypoints",None) is not None else None
+            pts.append(kp)
+        if faces:
+            E = arc.embed_batch(faces, pts)
+            if E.size:
+                embs.extend(list(E))
+                cv2.putText(frame, f"samples: {len(embs)}/{wanted}", (10,30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,0,0),2)
         cv2.imshow("enroll", frame)
         k=cv2.waitKey(1)&0xFF
         if k==ord('q'): break
@@ -82,10 +83,10 @@ def collect_from_camera(yolo, arc, wanted=50, min_conf=0.3, min_face=40):
 def main():
     ap=argparse.ArgumentParser("Dinamik kişi ekleme")
     ap.add_argument("--db", type=str, default="face_db.pkl")
-    ap.add_argument("--name", type=str, required=True, help="Yeni/var olan kişi adı")
+    ap.add_argument("--name", type=str, required=True)
     ap.add_argument("--mode", choices=["folder","camera"], default="folder")
-    ap.add_argument("--folder", type=str, help="mode=folder için klasör")
-    ap.add_argument("--wanted", type=int, default=50, help="mode=camera için örnek sayısı")
+    ap.add_argument("--folder", type=str)
+    ap.add_argument("--wanted", type=int, default=50)
     ap.add_argument("--yolo_weights", type=str, default="models/yolov8n-face.pt")
     ap.add_argument("--arcface_onnx", type=str, default="models/arcface_r100.onnx")
     ap.add_argument("--min_conf", type=float, default=0.30)
@@ -94,9 +95,9 @@ def main():
     args=ap.parse_args()
 
     if not os.path.exists(args.db):
-        raise FileNotFoundError(f"DB yok: {args.db} (önce arc_enroll.py ile oluştur)")
+        raise FileNotFoundError(f"DB yok: {args.db}")
 
-    yolo = YOLO(args.yolo_weights); yolo.to('cuda')  # GPU
+    yolo = YOLO(args.yolo_weights); yolo.to('cuda')
     arc  = ArcFaceONNX(args.arcface_onnx, providers=["CUDAExecutionProvider","CPUExecutionProvider"])
 
     if args.mode=="folder":

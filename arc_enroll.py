@@ -7,26 +7,6 @@ from tqdm import tqdm
 from ultralytics import YOLO
 from arc_utils import ArcFaceONNX
 
-# ---- ArcFace 112x112 referans 5-nokta şablonu (RGB) ----
-ARCREF = np.array([
-    [38.2946, 51.6963],   # left eye
-    [73.5318, 51.5014],   # right eye
-    [56.0252, 71.7366],   # nose
-    [41.5493, 92.3655],   # left mouth
-    [70.7299, 92.2041],   # right mouth
-], dtype=np.float32)
-
-def warp_by_5pts(bgr, pts, out=112):
-    """pts: (5,2) float32, (x,y) in image coords"""
-    try:
-        M, _ = cv2.estimateAffinePartial2D(pts.astype(np.float32), ARCREF)
-        if M is None:
-            return None
-        aligned = cv2.warpAffine(bgr, M, (out, out), flags=cv2.INTER_LINEAR)
-        return aligned
-    except Exception:
-        return None
-
 def collect_images(data_dir):
     persons = {}
     for name in sorted(os.listdir(data_dir)):
@@ -50,9 +30,12 @@ def main():
     ap.add_argument("--use_all_faces", action="store_true")
     args = ap.parse_args()
 
-    yolo = YOLO(args.yolo_weights)
-    yolo.to("cuda")  # GPU
+    yolo = YOLO(args.yolo_weights); yolo.to("cuda")
     arc = ArcFaceONNX(args.arcface_onnx, providers=["CUDAExecutionProvider","CPUExecutionProvider"])
+
+    # Warm-up
+    _ = yolo.predict(source=np.zeros((480,640,3), np.uint8), device=0, verbose=False)
+    _ = arc.embed(np.zeros((112,112,3), np.uint8))
 
     persons = collect_images(args.data_dir)
     if not persons:
@@ -65,63 +48,54 @@ def main():
     }}
 
     for name, paths in persons.items():
-        embs = []
+        embs_all = []
         for path in tqdm(paths, desc=f"Processing {name}"):
             img = cv2.imread(path)
             if img is None:
                 continue
-
-            # YOLO tahmini (GPU)
             res = yolo.predict(source=img, device=0, verbose=False)[0]
 
-            boxes = []
-            for b in res.boxes:
+            faces, pts = [], []
+            for i, b in enumerate(res.boxes):
                 conf = float(b.conf[0].cpu().numpy())
                 if conf < args.min_conf:
                     continue
                 x1, y1, x2, y2 = map(int, b.xyxy[0].cpu().numpy())
-                boxes.append((x1, y1, x2, y2, conf))
-            if not boxes:
-                continue
-
-            if not args.use_all_faces:
-                boxes.sort(key=lambda bb: (bb[2]-bb[0])*(bb[3]-bb[1]), reverse=True)
-                boxes = [boxes[0]]
-
-            for i, (x1, y1, x2, y2, _) in enumerate(boxes):
                 h, w = img.shape[:2]
                 x1, y1 = max(0, x1), max(0, y1)
                 x2, y2 = min(w, x2), min(h, y2)
                 face = img[y1:y2, x1:x2]
-                if face.size == 0:
+                if face.size == 0 or min(face.shape[:2]) < args.min_face:
                     continue
-                if min(face.shape[:2]) < args.min_face:
-                    continue
-
-                # 5-nokta varsa hizala
-                aligned = None
+                faces.append(face)
                 if getattr(res, "keypoints", None) is not None:
-                    try:
-                        kp = res.keypoints.xy[i].cpu().numpy().astype(np.float32)  # (5,2) abs coords
-                        aligned = warp_by_5pts(img, kp, out=112)
-                    except Exception:
-                        aligned = None
+                    pts.append(res.keypoints.xy[i].cpu().numpy().astype(np.float32))
+                else:
+                    pts.append(None)
 
-                crop = aligned if aligned is not None else face
-                emb = arc.embed(crop)  # (512,)
-                embs.append(emb)
+            if not faces:
+                continue
+            if not args.use_all_faces:
+                # sadece en büyük yüz
+                areas = [f.shape[0] * f.shape[1] for f in faces]
+                keep = int(np.argmax(areas))
+                faces = [faces[keep]]
+                pts = [pts[keep]]
 
-        if embs:
-            E = np.stack(embs, axis=0)
-            proto = E.mean(axis=0)
-            proto = proto / (np.linalg.norm(proto) + 1e-8)
+            # batch embed
+            E = arc.embed_batch(faces, pts)  # (N,512)
+            if E.size:
+                embs_all.append(E)
+
+        if embs_all:
+            E = np.concatenate(embs_all, axis=0)
+            proto = E.mean(axis=0); proto /= (np.linalg.norm(proto) + 1e-8)
             db["persons"][name] = E.astype(np.float32)
-            db["protos"][name] = proto.astype(np.float32)
-            print(f"[{name}] {len(E)} embeddings; proto ready.")
+            db["protos"][name]  = proto.astype(np.float32)
+            print(f"[{name}] {E.shape[0]} embeddings; proto ready.")
         else:
             print(f"[{name}] No valid embeddings.")
 
-    # güvenli kaydet
     tmp = args.out_db + ".tmp"
     joblib.dump(db, tmp)
     os.replace(tmp, args.out_db)
